@@ -133,7 +133,7 @@ mod tests {
         t.on_key(A, true);
         t.on_flags_changed(SHIFT, true);
         assert_eq!(t.release_all(), vec![A, SHIFT]);
-        assert!(t.release_all().is_empty());
+        assert_eq!(t.release_all(), Vec::<u16>::new());
     }
 
     #[test]
