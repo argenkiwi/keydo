@@ -33,6 +33,9 @@ pub struct DeviceEvent {
     pub pressed: u8,
     pub x: i32,
     pub y: i32,
+    /// When the event happened, on the daemon's `current_time_ms` clock, if
+    /// the backend knows it; `None` means "use the time it was read".
+    pub time_ms: Option<i64>,
 }
 
 /// Outcome of one [`Device::read_event`] call.
@@ -440,7 +443,7 @@ impl Device {
             }
             // Device removed.
             self.fd = -1;
-            return ReadResult::Event(DeviceEvent { event_type: DeviceEventType::Removed, code: 0, pressed: 0, x: 0, y: 0 });
+            return ReadResult::Event(DeviceEvent { event_type: DeviceEventType::Removed, code: 0, pressed: 0, x: 0, y: 0, time_ms: None });
         }
 
         match ev.type_ {
@@ -454,12 +457,12 @@ impl Device {
                 } else {
                     ev.code as u8
                 };
-                ReadResult::Event(DeviceEvent { event_type: DeviceEventType::Key, code, pressed: ev.value as u8, x: 0, y: 0 })
+                ReadResult::Event(DeviceEvent { event_type: DeviceEventType::Key, code, pressed: ev.value as u8, x: 0, y: 0, time_ms: None })
             }
             EV_REL => {
                 match ev.code {
-                    REL_WHEEL  => ReadResult::Event(DeviceEvent { event_type: DeviceEventType::MouseScroll, code: 0, pressed: 0, x: 0, y: ev.value }),
-                    REL_HWHEEL => ReadResult::Event(DeviceEvent { event_type: DeviceEventType::MouseScroll, code: 0, pressed: 0, x: ev.value, y: 0 }),
+                    REL_WHEEL  => ReadResult::Event(DeviceEvent { event_type: DeviceEventType::MouseScroll, code: 0, pressed: 0, x: 0, y: ev.value, time_ms: None }),
+                    REL_HWHEEL => ReadResult::Event(DeviceEvent { event_type: DeviceEventType::MouseScroll, code: 0, pressed: 0, x: ev.value, y: 0, time_ms: None }),
                     REL_X => { self.pending_rel_x += ev.value; ReadResult::Ignored }
                     REL_Y => { self.pending_rel_y += ev.value; ReadResult::Ignored }
                     _ => ReadResult::Ignored,
@@ -471,7 +474,7 @@ impl Device {
                     let y = self.pending_rel_y;
                     self.pending_rel_x = 0;
                     self.pending_rel_y = 0;
-                    ReadResult::Event(DeviceEvent { event_type: DeviceEventType::MouseMove, code: 0, pressed: 0, x, y })
+                    ReadResult::Event(DeviceEvent { event_type: DeviceEventType::MouseMove, code: 0, pressed: 0, x, y, time_ms: None })
                 } else {
                     ReadResult::Ignored
                 }
@@ -481,17 +484,17 @@ impl Device {
                     ABS_X => {
                         let w = self.maxx.saturating_sub(self.minx).max(1);
                         ReadResult::Event(DeviceEvent { event_type: DeviceEventType::MouseMoveAbs, code: 0, pressed: 0,
-                                           x: ((ev.value as u32).wrapping_sub(self.minx) * 1024 / w) as i32, y: 0 })
+                                           x: ((ev.value as u32).wrapping_sub(self.minx) * 1024 / w) as i32, y: 0, time_ms: None })
                     }
                     ABS_Y => {
                         let h = self.maxy.saturating_sub(self.miny).max(1);
                         ReadResult::Event(DeviceEvent { event_type: DeviceEventType::MouseMoveAbs, code: 0, pressed: 0,
-                                           x: 0, y: ((ev.value as u32).wrapping_sub(self.miny) * 1024 / h) as i32 })
+                                           x: 0, y: ((ev.value as u32).wrapping_sub(self.miny) * 1024 / h) as i32, time_ms: None })
                     }
                     _ => ReadResult::Ignored,
                 }
             }
-            EV_LED => ReadResult::Event(DeviceEvent { event_type: DeviceEventType::Led, code: ev.code as u8, pressed: ev.value as u8, x: 0, y: 0 }),
+            EV_LED => ReadResult::Event(DeviceEvent { event_type: DeviceEventType::Led, code: ev.code as u8, pressed: ev.value as u8, x: 0, y: 0, time_ms: None }),
             _ => ReadResult::Ignored,
         }
     }
@@ -538,19 +541,19 @@ impl Device {
 
     pub fn read_event(&mut self) -> ReadResult {
         match crate::macos_input::tap_read(self.fd) {
-            crate::macos_input::TapReadResult::Ok(cgkey, pressed) => {
+            crate::macos_input::TapReadResult::Ok(cgkey, pressed, time_ms) => {
                 match crate::macos_input::cgkey_to_keyd_code(cgkey) {
                     // The tap wrote a keycode we have no keyd mapping for; more
                     // events may already be queued behind it.
                     None => ReadResult::Ignored,
                     Some(code) => ReadResult::Event(
-                        DeviceEvent { event_type: DeviceEventType::Key, code, pressed, x: 0, y: 0 },
+                        DeviceEvent { event_type: DeviceEventType::Key, code, pressed, x: 0, y: 0, time_ms: Some(time_ms) },
                     ),
                 }
             }
             crate::macos_input::TapReadResult::EOF => {
                 self.fd = -1;
-                ReadResult::Event(DeviceEvent { event_type: DeviceEventType::Removed, code: 0, pressed: 0, x: 0, y: 0 })
+                ReadResult::Event(DeviceEvent { event_type: DeviceEventType::Removed, code: 0, pressed: 0, x: 0, y: 0, time_ms: None })
             }
             crate::macos_input::TapReadResult::None => ReadResult::Idle,
         }
@@ -612,13 +615,13 @@ impl Device {
         let Some(rx) = self.rx.as_ref() else { return ReadResult::Idle };
         match rx.try_recv() {
             Ok((code, pressed)) => ReadResult::Event(DeviceEvent {
-                event_type: DeviceEventType::Key, code, pressed, x: 0, y: 0,
+                event_type: DeviceEventType::Key, code, pressed, x: 0, y: 0, time_ms: None,
             }),
             Err(TryRecvError::Empty) => ReadResult::Idle,
             Err(TryRecvError::Disconnected) => {
                 self.fd = -1;
                 ReadResult::Event(DeviceEvent {
-                    event_type: DeviceEventType::Removed, code: 0, pressed: 0, x: 0, y: 0,
+                    event_type: DeviceEventType::Removed, code: 0, pressed: 0, x: 0, y: 0, time_ms: None,
                 })
             }
         }

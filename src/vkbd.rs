@@ -304,6 +304,8 @@ mod macos_vkbd {
 
             let shared_clone = Arc::clone(&shared);
             std::thread::spawn(move || {
+                // Repeats should keep pace under load like the keys themselves.
+                macos_input::set_user_interactive_qos();
                 let (delay_ms, interval_ms) = macos_input::get_repeat_settings();
                 let (lock, cvar) = &*shared_clone;
 

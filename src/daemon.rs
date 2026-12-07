@@ -34,11 +34,41 @@ use crate::vkbd::Vkbd;
 #[cfg(target_os = "linux")]
 const REALTIME_SCHED_PRIORITY: libc::c_int = 49;
 
-fn current_time_ms() -> i64 {
+/// Milliseconds since the first call, on a monotonic clock shared by the
+/// daemon loop and the input backends (the macOS tap stamps events with it).
+pub(crate) fn current_time_ms() -> i64 {
     use std::sync::OnceLock;
     use std::time::Instant;
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as i64
+}
+
+/// Rate-limited warning for input events that reach the daemon late, so
+/// residual lag can be told apart from lag elsewhere (WindowServer, the app).
+#[cfg(unix)]
+#[derive(Default)]
+struct LateEventLog {
+    /// Late events since the last warning, and the worst delay among them.
+    count: u32,
+    worst_ms: i64,
+    last_warn_ms: i64,
+}
+
+#[cfg(unix)]
+impl LateEventLog {
+    fn note(&mut self, delay_ms: i64) {
+        if delay_ms < LATE_EVENT_WARN_MS { return; }
+        self.count += 1;
+        self.worst_ms = self.worst_ms.max(delay_ms);
+        let now = current_time_ms();
+        if now - self.last_warn_ms >= 1000 {
+            log::warn!(
+                "{} input event(s) reached the daemon late (worst {} ms)",
+                self.count, self.worst_ms,
+            );
+            *self = LateEventLog { last_warn_ms: now, ..Default::default() };
+        }
+    }
 }
 
 fn caps_to_id_flags(caps: u8) -> u8 {
@@ -174,11 +204,20 @@ struct KbdRuntime {
     /// pending engine timeout, or -1 if none. Lets the loop tick only the
     /// keyboards that are actually due.
     deadline: i64,
+    /// Time of the last event fed to this keyboard. Event times come from the
+    /// input backend and can trail a tick already delivered; they are clamped
+    /// to this so the engine never sees time run backwards.
+    last_time: i64,
 }
 
 impl KbdRuntime {
-    const IDLE: Self = Self { deadline: -1 };
+    const IDLE: Self = Self { deadline: -1, last_time: 0 };
 }
+
+/// An input event delivered to the daemon this many ms after the backend saw
+/// it is logged as late (the daemon thread was starved).
+#[cfg(unix)]
+const LATE_EVENT_WARN_MS: i64 = 30;
 
 // ── Daemon ─────────────────────────────────────────────────────────────────
 
@@ -284,7 +323,10 @@ impl Daemon {
     }
 
     /// Feed one event to keyboard `kbd_idx` and record its next deadline.
-    fn dispatch_kbd(&mut self, kbd_idx: usize, event: KeyEvent, now: i64) {
+    ///
+    /// `event.timestamp` is when the event happened, which may be earlier than
+    /// `now`; it is clamped into `[last event time, now]`.
+    fn dispatch_kbd(&mut self, kbd_idx: usize, mut event: KeyEvent, now: i64) {
         let Daemon { output: out, keyboards, devices, device_kbd, grabbed_fds, kbd_rt, .. } = self;
 
         // Raw fds of grabbed, non-virtual physical devices for this keyboard,
@@ -306,6 +348,9 @@ impl Daemon {
         let _ = (&devices, &device_kbd);
 
         let rt = &mut kbd_rt[kbd_idx];
+        let time = i64::from(event.timestamp).clamp(rt.last_time, now.max(rt.last_time));
+        event.timestamp = time as i32;
+        rt.last_time = time;
         let mut adapter = DaemonOutput {
             vkbd:       &out.vkbd,
             keystate:   &mut out.keystate,
@@ -315,8 +360,9 @@ impl Daemon {
         };
         let next = keyboards[kbd_idx].kbd_process_events(&mut adapter, &[event]);
         // The return value is this keyboard's own earliest pending timeout,
-        // so it replaces (not merely tightens) the stored deadline.
-        rt.deadline = if next > 0 { now + next } else { -1 };
+        // relative to the event's time, so it replaces (not merely tightens)
+        // the stored deadline.
+        rt.deadline = if next > 0 { time + next } else { -1 };
     }
 
     fn reload(&mut self) {
@@ -452,6 +498,12 @@ impl Daemon {
         };
 
         let mut panic_state = PanicState::new();
+        let mut late_events = LateEventLog::default();
+
+        // Input lag on macOS largely comes from this thread being throttled
+        // at default QoS; Linux gets SCHED_FIFO above instead.
+        #[cfg(target_os = "macos")]
+        crate::macos_input::set_user_interactive_qos();
 
         // The pollfd set only changes when a device is added or removed, so it
         // is built once and reused. Rebuilding it per iteration would mean a
@@ -517,13 +569,12 @@ impl Daemon {
                 continue;
             }
 
-            // ── Keyboard timeouts (only keyboards that are due) ───────────
-            self.tick_due_keyboards(now);
-
-            // ── Reap exited command(...) children ─────────────────────────
-            reap_children();
-
             // ── Device events ─────────────────────────────────────────────
+            // Drained *before* due timeouts fire: under load the loop can wake
+            // late with a key event already queued that happened before a
+            // deadline (e.g. the release of a quick tap). Feeding it first,
+            // at its own time, lets the engine resolve it as a tap instead of
+            // the timeout winning and resolving a hold.
             for (i, pfd) in pfds.iter().enumerate().take(dev_count) {
                 if pfd.revents == 0 { continue; }
                 let kbd_idx = self.device_kbd[i];
@@ -546,11 +597,13 @@ impl Daemon {
                             if !self.devices[i].is_virtual {
                                 panic_state.check(devev.code, devev.pressed != 0);
                             }
+                            let time = devev.time_ms.unwrap_or(now);
+                            late_events.note(now - time);
                             if let Some(ki) = kbd_idx {
                                 let ev = KeyEvent {
                                     code:      devev.code,
                                     pressed:   devev.pressed,
-                                    timestamp: now as i32,
+                                    timestamp: time as i32,
                                 };
                                 self.dispatch_kbd(ki, ev, now);
                             }
@@ -559,6 +612,12 @@ impl Daemon {
                     }
                 }
             }
+
+            // ── Keyboard timeouts (only keyboards that are due) ───────────
+            self.tick_due_keyboards(now);
+
+            // ── Reap exited command(...) children ─────────────────────────
+            reap_children();
 
             // ── IPC connections ───────────────────────────────────────────
             if ipc_pfd_idx.is_some_and(|idx| pfds[idx].revents & libc::POLLIN != 0) {

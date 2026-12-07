@@ -5,6 +5,7 @@ use std::os::unix::io::RawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use libc::{c_void, c_long, c_char};
+use crate::tap_tracker::KeyTracker;
 
 // ── FFI types ────────────────────────────────────────────────────────────────
 
@@ -21,6 +22,20 @@ type CGEventMask        = u64;
 pub type CGEventFlags   = u64;
 pub type CGKeyCode      = u16;
 type CGEventField       = u32;
+type CFRunLoopTimerRef  = *mut c_void;
+type CFAbsoluteTime     = f64;
+type CFTimeInterval     = f64;
+
+#[repr(C)]
+struct CFRunLoopTimerContext {
+    version:          c_long,
+    info:             *mut c_void,
+    retain:           *const c_void,
+    release:          *const c_void,
+    copy_description: *const c_void,
+}
+
+type TimerCallbackFn = unsafe extern "C" fn(CFRunLoopTimerRef, *mut c_void);
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -56,6 +71,10 @@ pub const FLAG_SECONDARY_FN: CGEventFlags = 0x0080_0000;
 
 const KEYD_MARKER: i64 = 0x6B65_7964;
 
+/// How often the tap thread checks that the tap is still enabled and whether
+/// Secure Keyboard Entry has toggled.
+const WATCHDOG_INTERVAL_S: CFTimeInterval = 0.5;
+
 type TapCallbackFn = unsafe extern "C" fn(
     CGEventTapProxy, CGEventType, CGEventRef, *mut c_void,
 ) -> CGEventRef;
@@ -74,6 +93,19 @@ unsafe extern "C" {
     ) -> CFMachPortRef;
 
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
+
+    fn CFAbsoluteTimeGetCurrent() -> CFAbsoluteTime;
+    fn CFRunLoopTimerCreate(
+        alloc:     CFAllocatorRef,
+        fire_date: CFAbsoluteTime,
+        interval:  CFTimeInterval,
+        flags:     u64,
+        order:     c_long,
+        callout:   TimerCallbackFn,
+        context:   *mut CFRunLoopTimerContext,
+    ) -> CFRunLoopTimerRef;
+    fn CFRunLoopAddTimer(rl: CFRunLoopRef, timer: CFRunLoopTimerRef, mode: CFStringRef);
 
     fn CFMachPortCreateRunLoopSource(
         alloc: CFAllocatorRef,
@@ -110,6 +142,13 @@ unsafe extern "C" {
         encoding: u32,
     ) -> CFStringRef;
     static kCFPreferencesAnyApplication: CFStringRef;
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    /// True while any process has Secure Event Input enabled (password
+    /// fields, Terminal's Secure Keyboard Entry); taps then see no keys.
+    fn IsSecureEventInputEnabled() -> bool;
 }
 
 
@@ -313,7 +352,11 @@ pub fn active_modifier_flags(key_states: &[u8; 128]) -> CGEventFlags {
 struct TapCtx {
     write_fd: RawFd,
     port:     CFMachPortRef,  // set before CFRunLoopRun, before callback can fire
-    mod_down: [u8; 128],
+    /// Keys reported to the daemon as held. Shared by the tap callback and the
+    /// watchdog timer, which run serially on the same run loop thread.
+    keys:     KeyTracker,
+    /// Secure Event Input state at the last watchdog tick.
+    secure_input: bool,
     /// When true the tap consumes events (daemon "grab"); when false it passes
     /// them through unchanged (monitor — observe without altering the stream).
     suppress: Arc<AtomicBool>,
@@ -333,6 +376,8 @@ unsafe extern "C" fn tap_callback(
         if event_type == CG_TAP_DISABLED_TIMEOUT || event_type == CG_TAP_DISABLED_USER {
             log::warn!("keyd: event tap disabled, re-enabling");
             CGEventTapEnable(ctx.port, true);
+            // Events were lost while the tap was off.
+            release_all(ctx, "event tap was disabled");
             return event;
         }
 
@@ -345,7 +390,7 @@ unsafe extern "C" fn tap_callback(
         let suppress = ctx.suppress.load(Ordering::Relaxed);
         let passthrough = if suppress { std::ptr::null_mut() } else { event };
 
-        let (cgkey, pressed): (u16, u8) = match event_type {
+        let (cgkey, pressed): (u16, Option<u8>) = match event_type {
             CG_EVENT_KEY_DOWN => {
                 // OS auto-repeat: don't forward to the reader. Keyd's Vkbd drives
                 // its own repeat via post_key_repeat, so feeding OS repeats into the
@@ -355,10 +400,12 @@ unsafe extern "C" fn tap_callback(
                 if CGEventGetIntegerValueField(event, FIELD_KBD_AUTOREPEAT) != 0 {
                     return passthrough;
                 }
-                (CGEventGetIntegerValueField(event, FIELD_KBD_KEYCODE) as u16, 1)
+                let k = CGEventGetIntegerValueField(event, FIELD_KBD_KEYCODE) as u16;
+                (k, ctx.keys.on_key(k, true))
             }
             CG_EVENT_KEY_UP => {
-                (CGEventGetIntegerValueField(event, FIELD_KBD_KEYCODE) as u16, 0)
+                let k = CGEventGetIntegerValueField(event, FIELD_KBD_KEYCODE) as u16;
+                (k, ctx.keys.on_key(k, false))
             }
             CG_EVENT_FLAGS_CHANGED => {
                 let k = CGEventGetIntegerValueField(event, FIELD_KBD_KEYCODE) as u16;
@@ -368,28 +415,97 @@ unsafe extern "C" fn tap_callback(
             _ => return event,  // NX_SYSDEFINED (media keys) etc: pass through
         };
 
-        log::trace!("keyd tap: cgkey={cgkey}, pressed={pressed}");
-        let raw: [u8; 3] = [(cgkey >> 8) as u8, (cgkey & 0xFF) as u8, pressed];
-        if libc::write(ctx.write_fd, raw.as_ptr() as *const c_void, 3) < 0 {
-            log::error!("keyd: failed to write to pipe");
+        log::trace!("keyd tap: cgkey={cgkey}, pressed={pressed:?}");
+        if let Some(pressed) = pressed {
+            write_event(ctx.write_fd, cgkey, pressed);
         }
 
         passthrough
     }
 }
 
-fn infer_mod_pressed(ctx: &mut TapCtx, cgkey: u16, flags: CGEventFlags) -> u8 {
-    if cgkey >= 128 { return 0; }
+/// Size of one tap → daemon pipe record: cgkey (u16 BE), pressed (u8), and
+/// the time the tap saw the event (i32 BE, `current_time_ms` clock). Records
+/// are far below PIPE_BUF, so each write is atomic and reads never split one.
+const TAP_RECORD_LEN: usize = 7;
+
+fn encode_record(cgkey: u16, pressed: u8, time_ms: i64) -> [u8; TAP_RECORD_LEN] {
+    let [k0, k1] = cgkey.to_be_bytes();
+    let [t0, t1, t2, t3] = (time_ms as i32).to_be_bytes();
+    [k0, k1, pressed, t0, t1, t2, t3]
+}
+
+fn decode_record(buf: [u8; TAP_RECORD_LEN]) -> (u16, u8, i64) {
+    let cgkey = u16::from_be_bytes([buf[0], buf[1]]);
+    let time  = i32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]]);
+    (cgkey, buf[2], i64::from(time))
+}
+
+/// Timestamped at the moment the tap sees the event, so the daemon's timing
+/// decisions (tap vs hold) don't absorb its own scheduling delay.
+fn write_event(fd: RawFd, cgkey: u16, pressed: u8) {
+    let raw = encode_record(cgkey, pressed, crate::daemon::current_time_ms());
+    // SAFETY: fd is the pipe write end owned by TapCtx; raw is a valid buffer.
+    if unsafe { libc::write(fd, raw.as_ptr() as *const c_void, TAP_RECORD_LEN) } < 0 {
+        log::error!("keyd: failed to write to pipe");
+    }
+}
+
+/// FlagsChanged has no direction, only the resulting flags; let the tracker
+/// infer it from the key's own flag bit.
+fn infer_mod_pressed(ctx: &mut TapCtx, cgkey: u16, flags: CGEventFlags) -> Option<u8> {
     let bit = modifier_bit_for_cgkey(cgkey);
-    if bit == 0 { return 0; }
-    let flag_set = (flags & bit) != 0;
-    let was_down = ctx.mod_down[cgkey as usize] != 0;
-    let pressed  = u8::from(flag_set && !was_down);
-    ctx.mod_down[cgkey as usize] = pressed;
-    pressed
+    if bit == 0 { return None; }
+    ctx.keys.on_flags_changed(cgkey, (flags & bit) != 0)
+}
+
+/// Events were lost: send a release for every key reported down, so the
+/// daemon drops whatever those keys were driving. macOS cannot say which of
+/// them are still physically held (see `tap_tracker`), so all are released.
+fn release_all(ctx: &mut TapCtx, reason: &str) {
+    for cgkey in ctx.keys.release_all() {
+        log::warn!("keyd: {reason}; releasing cgkey={cgkey}");
+        write_event(ctx.write_fd, cgkey, 0);
+    }
+}
+
+/// Periodic watchdog on the tap's run loop. Re-enables a tap that was
+/// disabled without its callback being told, and releases held keys whenever
+/// Secure Event Input toggles, since key-ups are invisible while it is on.
+unsafe extern "C" fn watchdog_callback(_timer: CFRunLoopTimerRef, info: *mut c_void) {
+    // SAFETY: info is the TapCtx pointer, valid for the run loop's lifetime;
+    // the timer and the tap callback run serially on the same thread.
+    let ctx = unsafe { &mut *(info as *mut TapCtx) };
+    // SAFETY: ctx.port is the live tap, set before the run loop started.
+    if unsafe { !CGEventTapIsEnabled(ctx.port) } {
+        log::warn!("keyd: event tap found disabled, re-enabling");
+        unsafe { CGEventTapEnable(ctx.port, true) };
+        release_all(ctx, "event tap was disabled");
+    }
+    // SAFETY: read-only Carbon query with no arguments.
+    let secure = unsafe { IsSecureEventInputEnabled() };
+    if secure != ctx.secure_input {
+        ctx.secure_input = secure;
+        log::info!("keyd: secure event input {}", if secure { "enabled" } else { "disabled" });
+        release_all(ctx, "secure event input toggled");
+    }
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
+
+/// Raise the calling thread to the highest QoS class, as for UI event
+/// handling. Without it, keydo's threads run at default QoS inside a launchd
+/// agent and are throttled and timer-coalesced under load, which shows up as
+/// input lag and late tap-hold decisions.
+pub fn set_user_interactive_qos() {
+    // SAFETY: affects only the calling thread; the arguments are valid constants.
+    let rc = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
+    };
+    if rc != 0 {
+        log::warn!("keyd: pthread_set_qos_class_self_np failed: {rc}");
+    }
+}
 
 /// Start the CGEventTap on a background thread. Returns the pipe read fd and a
 /// shared flag controlling whether the tap consumes events. The flag starts
@@ -413,7 +529,8 @@ pub fn tap_init() -> (RawFd, Arc<AtomicBool>) {
     let ctx_addr: usize = Box::into_raw(Box::new(TapCtx {
         write_fd,
         port:     std::ptr::null_mut(),
-        mod_down: [0; 128],
+        keys:     KeyTracker::new(),
+        secure_input: false,
         suppress: Arc::clone(&suppress),
     })) as usize;
 
@@ -423,6 +540,9 @@ pub fn tap_init() -> (RawFd, Arc<AtomicBool>) {
         | (1u64 << NX_SYSDEFINED);
 
     std::thread::spawn(move || {
+        // A slow callback gets the tap disabled by macOS and adds input lag;
+        // keep this thread off the throttled default QoS.
+        set_user_interactive_qos();
         // SAFETY: ctx_addr was obtained from Box::into_raw; the Box is not freed until the run loop exits.
         let ctx_ptr = ctx_addr as *mut TapCtx;
         unsafe {
@@ -446,9 +566,31 @@ pub fn tap_init() -> (RawFd, Arc<AtomicBool>) {
             CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
             CGEventTapEnable(port, true);
 
+            let mut timer_ctx = CFRunLoopTimerContext {
+                version: 0,
+                info: ctx_ptr as *mut c_void,
+                retain: std::ptr::null(),
+                release: std::ptr::null(),
+                copy_description: std::ptr::null(),
+            };
+            let timer = CFRunLoopTimerCreate(
+                std::ptr::null(),
+                CFAbsoluteTimeGetCurrent() + WATCHDOG_INTERVAL_S,
+                WATCHDOG_INTERVAL_S,
+                0, 0,
+                watchdog_callback,
+                &mut timer_ctx,
+            );
+            if timer.is_null() {
+                log::error!("keyd: failed to create tap watchdog timer");
+            } else {
+                CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopCommonModes);
+            }
+
             log::info!("keyd: CGEventTap active");
             CFRunLoopRun();
 
+            if !timer.is_null() { CFRelease(timer as CFTypeRef); }
             CFRelease(src as CFTypeRef);
             CFRelease(port as CFTypeRef);
         }
@@ -459,23 +601,25 @@ pub fn tap_init() -> (RawFd, Arc<AtomicBool>) {
 
 #[derive(Debug, PartialEq)]
 pub enum TapReadResult {
-    Ok(u16, u8),
+    /// cgkey, pressed, time the tap saw it (`current_time_ms` clock).
+    Ok(u16, u8, i64),
     None,
     EOF,
 }
 
 /// Non-blocking read of one pending event from the tap pipe.
 pub fn tap_read(fd: RawFd) -> TapReadResult {
-    let mut buf = [0u8; 3];
-    // SAFETY: fd is the read end of the pipe created in tap_init; buffer is 3 bytes as expected.
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut c_void, 3) };
+    let mut buf = [0u8; TAP_RECORD_LEN];
+    // SAFETY: fd is the read end of the pipe created in tap_init; buf holds one record.
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut c_void, TAP_RECORD_LEN) };
     if n == 0 {
         return TapReadResult::EOF;
     }
-    if n < 3 {
+    if n < TAP_RECORD_LEN as isize {
         return TapReadResult::None;
     }
-    TapReadResult::Ok(u16::from_be_bytes([buf[0], buf[1]]), buf[2])
+    let (cgkey, pressed, time_ms) = decode_record(buf);
+    TapReadResult::Ok(cgkey, pressed, time_ms)
 }
 
 /// Read the system key-repeat delay and interval (both in milliseconds).
@@ -750,6 +894,13 @@ mod tests {
                 .position(|&k| k == keyd && keyd != 0)
                 .map(|i| i as u16);
             assert_eq!(keyd_to_cgkey_code(keyd), expected, "mismatch for keyd code {keyd}");
+        }
+    }
+
+    #[test]
+    fn tap_record_round_trips() {
+        for &(k, p, t) in &[(0x38u16, 1u8, 0i64), (0x7F, 0, 123_456), (0, 1, i64::from(i32::MAX))] {
+            assert_eq!(decode_record(encode_record(k, p, t)), (k, p, t));
         }
     }
 
