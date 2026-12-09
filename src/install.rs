@@ -54,6 +54,9 @@ pub fn install(_init: InitSystem) -> Result<(), String> {
     <key>KeepAlive</key>
     <true/>
 
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
     <key>StandardOutPath</key>
     <string>{log_path}</string>
 

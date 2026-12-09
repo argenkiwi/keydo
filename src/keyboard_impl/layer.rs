@@ -15,10 +15,10 @@ impl Keyboard {
     }
 
     pub(super) fn reset_keystate<O: Output>(&mut self, output: &mut O) {
-        for i in 0..256 {
-            if self.keystate[i] != 0 {
-                output.send_key(i as u8, 0);
-                self.keystate[i] = 0;
+        for (code, state) in self.keystate.iter_mut().enumerate() {
+            if *state != 0 {
+                output.send_key(code as u8, 0);
+                *state = 0;
             }
         }
     }

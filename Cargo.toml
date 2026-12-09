@@ -1,12 +1,11 @@
 [package]
 name        = "keydo"
-version     = "0.3.6"
+version     = "0.3.7"
 edition     = "2024"
 license     = "MIT"
 authors     = ["Leandro Peralta <leandro.peralta@gethomesafe.com>"]
 description = "A keyboard remapping daemon for macOS, ported from keyd (https://github.com/rvaiya/keyd)"
 repository  = "https://github.com/argenkiwi/keydo"
-homepage    = "https://github.com/argenkiwi/keydo"
 keywords    = ["keyboard", "remap", "daemon", "macos", "input"]
 categories  = ["command-line-utilities"]
 readme      = "README.md"
@@ -21,8 +20,8 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [lints.rust]
-future-incompatible = "warn"
-nonstandard-style = "warn"
+future_incompatible = "warn"
+nonstandard_style = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -31,25 +30,25 @@ unwrap_used = "warn"
 expect_used = "warn"
 missing_safety_doc = "warn"
 # Cast warnings: pervasive in FFI/syscall code; suppress globally and handle per-site where needed
-cast-possible-truncation = "allow"
-cast-sign-loss = "allow"
-cast-possible-wrap = "allow"
-cast-lossless = "allow"
-ptr-as-ptr = "allow"
-ptr-cast-constness = "allow"
-borrow-as-ptr = "allow"
-ref-as-ptr = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_lossless = "allow"
+ptr_as_ptr = "allow"
+ptr_cast_constness = "allow"
+borrow_as_ptr = "allow"
+ref_as_ptr = "allow"
 # Pedantic suppressions not applicable to this systems codebase
-must-use-candidate = "allow"
-missing-errors-doc = "allow"
-missing-panics-doc = "allow"
-doc-markdown = "allow"
-too-many-lines = "allow"
-elidable-lifetime-names = "allow"
-unreadable-literal = "allow" # generated unicode codepoint table in unicode.rs
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+too_many_lines = "allow"
+elidable_lifetime_names = "allow"
+unreadable_literal = "allow" # generated unicode codepoint table in unicode.rs
 # Wildcard imports are pervasive for internal prelude-like modules (config::*, keys::*)
-wildcard-imports = "allow"
-similar-names = "allow"
+wildcard_imports = "allow"
+similar_names = "allow"
 
 [dependencies]
 clap = { version = "4.6.1", features = ["derive"] }

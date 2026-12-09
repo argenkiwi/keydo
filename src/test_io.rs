@@ -757,8 +757,8 @@ mod tests {
         // Give any pending timeouts a chance to resolve.
         kbd.kbd_process_events(&mut output, &[KeyEvent { code: 0, pressed: 0, timestamp: 8000 }]);
 
-        for i in 0..256usize {
-            assert_eq!(kbd.keystate[i], 0, "output key {i} left stuck down");
+        for (i, &state) in kbd.keystate.iter().enumerate() {
+            assert_eq!(state, 0, "output key {i} left stuck down");
         }
         for i in 1..kbd.config.layers.len() {
             let ls = &kbd.layer_state[i];

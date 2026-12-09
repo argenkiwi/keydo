@@ -33,8 +33,8 @@ impl Keyboard {
         for li in 0..self.config.layers.len() {
             if self.layer_state[li].active == 0 { continue; }
             let layer = &self.config.layers[li];
-            for ci in 0..layer.nr_chords {
-                let r = Self::chord_event_match(&layer.chords[ci], queue);
+            for (ci, chord) in layer.chords[..layer.nr_chords].iter().enumerate() {
+                let r = Self::chord_event_match(chord, queue);
                 if r == 2 && self.layer_state[li].activation_time >= max_ts {
                     best_ci = Some(ci);
                     best_layer = li as i32;

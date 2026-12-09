@@ -17,6 +17,9 @@ pub mod ipc;
 pub mod install;
 #[cfg(target_os = "macos")]
 pub mod macos_input;
+// Used only by the macOS tap, but platform-agnostic so CI tests it everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod tap_tracker;
 // Translation tables compile (and are tested) on every platform; the hook FFI
 // inside is cfg(windows)-gated.
 #[cfg_attr(not(windows), allow(dead_code))]

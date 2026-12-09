@@ -46,8 +46,9 @@ impl Keyboard {
                 }
                 MacroEntryType::Release => {
                     if let Some(start) = self.macro_play.hold_start_idx.take() {
-                        for j in start..self.macro_play.entry_idx - 1 {
-                            output.send_key(mac.entries[j].data as u8, 0);
+                        let end = self.macro_play.entry_idx - 1;
+                        for held in mac.entries.iter().take(end).skip(start) {
+                            output.send_key(held.data as u8, 0);
                         }
                     }
                 }
@@ -122,8 +123,8 @@ impl Keyboard {
                 }
                 MacroEntryType::Release => {
                     if let Some(start) = hold_start.take() {
-                        for j in start..i {
-                            output.send_key(mac.entries[j].data as u8, 0);
+                        for held in mac.entries.iter().take(i).skip(start) {
+                            output.send_key(held.data as u8, 0);
                         }
                     }
                 }
